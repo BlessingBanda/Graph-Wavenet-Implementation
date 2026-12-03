@@ -47,13 +47,17 @@ class gcn(nn.Module):
 
 
 class gwnet(nn.Module):
-    def __init__(self, device, num_nodes, dropout=0.3, supports=None, gcn_bool=True, addaptadj=True, aptinit=None, in_dim=2,out_dim=12,residual_channels=32,dilation_channels=32,skip_channels=256,end_channels=512,kernel_size=2,blocks=4,layers=2):
+    def __init__(self, device, num_nodes, dropout=0.3, supports=None, gcn_bool=True, addaptadj=True, aptinit=None, in_dim=2,out_dim=12,residual_channels=32,dilation_channels=32,skip_channels=256,end_channels=512,kernel_size=2,blocks=4,layers=2,dual_adaptive=False):
         super(gwnet, self).__init__()
         self.dropout = dropout
         self.blocks = blocks
         self.layers = layers
         self.gcn_bool = gcn_bool
         self.addaptadj = addaptadj
+        # dual_adaptive: use the adaptive matrix A as P_f and A^T/rowsum(A^T) as P_b
+        # (Eq. 7), so A_lin has two transition matrices like the other variants.
+        self.dual_adaptive = dual_adaptive
+        n_adp = 2 if dual_adaptive else 1
 
         self.filter_convs = nn.ModuleList()
         self.gate_convs = nn.ModuleList()
@@ -79,7 +83,7 @@ class gwnet(nn.Module):
                     self.supports = []
                 self.nodevec1 = nn.Parameter(torch.randn(num_nodes, 10).to(device), requires_grad=True).to(device)
                 self.nodevec2 = nn.Parameter(torch.randn(10, num_nodes).to(device), requires_grad=True).to(device)
-                self.supports_len +=1
+                self.supports_len += n_adp
             else:
                 if supports is None:
                     self.supports = []
@@ -88,7 +92,7 @@ class gwnet(nn.Module):
                 initemb2 = torch.mm(torch.diag(p[:10] ** 0.5), n[:, :10].t())
                 self.nodevec1 = nn.Parameter(initemb1, requires_grad=True).to(device)
                 self.nodevec2 = nn.Parameter(initemb2, requires_grad=True).to(device)
-                self.supports_len += 1
+                self.supports_len += n_adp
 
 
 
@@ -151,7 +155,12 @@ class gwnet(nn.Module):
         new_supports = None
         if self.gcn_bool and self.addaptadj and self.supports is not None:
             adp = F.softmax(F.relu(torch.mm(self.nodevec1, self.nodevec2)), dim=1)
-            new_supports = self.supports + [adp]
+            if self.dual_adaptive:
+                adp_t = adp.t()
+                adp_b = adp_t / adp_t.sum(dim=1, keepdim=True)   # A^T / rowsum(A^T)
+                new_supports = self.supports + [adp, adp_b]
+            else:
+                new_supports = self.supports + [adp]
 
         # WaveNet layers
         for i in range(self.blocks * self.layers):

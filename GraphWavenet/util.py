@@ -135,6 +135,12 @@ def load_adj(pkl_filename, adjtype):
         adj = [asym_adj(adj_mx), asym_adj(np.transpose(adj_mx))]
     elif adjtype == "identity":
         adj = [np.diag(np.ones(adj_mx.shape[0])).astype(np.float32)]
+    elif adjtype == "doubleidentity":
+        # Identity control with dual transitions: I_N used as both P_f and P_b,
+        # so the graph layer has the same width (and parameter count) as the
+        # other dual-transition variants.
+        eye = np.diag(np.ones(adj_mx.shape[0])).astype(np.float32)
+        adj = [eye, eye.copy()]
     else:
         error = 0
         assert error, "adj type not defined"

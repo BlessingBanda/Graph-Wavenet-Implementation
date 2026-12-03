@@ -1,20 +1,25 @@
-import torch
-import numpy as np
 import argparse
+import csv
+import os
+import random
 import time
+
+import numpy as np
+import torch
+
 import util
-import matplotlib.pyplot as plt
 from engine import trainer
 
 parser = argparse.ArgumentParser()
-parser.add_argument('--device',type=str,default='cuda:3',help='')
-parser.add_argument('--data',type=str,default='data/METR-LA',help='data path')
+parser.add_argument('--device',type=str,default='cuda:0',help='')
+parser.add_argument('--data',type=str,default='data/METR-LA-ref',help='data path (a regime folder from prepare_regimes.py)')
 parser.add_argument('--adjdata',type=str,default='data/sensor_graph/adj_mx.pkl',help='adj data path')
-parser.add_argument('--adjtype',type=str,default='doubletransition',help='adj type')
+parser.add_argument('--adjtype',type=str,default='doubletransition',help='adj type (doubletransition, doubleidentity, ...)')
 parser.add_argument('--gcn_bool',action='store_true',help='whether to add graph convolution layer')
 parser.add_argument('--aptonly',action='store_true',help='whether only adaptive adj')
 parser.add_argument('--addaptadj',action='store_true',help='whether add adaptive adj')
 parser.add_argument('--randomadj',action='store_true',help='whether random initialize adaptive adj')
+parser.add_argument('--dual_adaptive',action='store_true',help='use A and A^T/rowsum(A^T) for the adaptive graph (Eq. 7)')
 parser.add_argument('--seq_length',type=int,default=12,help='')
 parser.add_argument('--nhid',type=int,default=32,help='')
 parser.add_argument('--in_dim',type=int,default=2,help='inputs dimension')
@@ -23,31 +28,88 @@ parser.add_argument('--batch_size',type=int,default=64,help='batch size')
 parser.add_argument('--learning_rate',type=float,default=0.001,help='learning rate')
 parser.add_argument('--dropout',type=float,default=0.3,help='dropout rate')
 parser.add_argument('--weight_decay',type=float,default=0.0001,help='weight decay rate')
-parser.add_argument('--epochs',type=int,default=100,help='')
+parser.add_argument('--epochs',type=int,default=100,help='maximum number of epochs')
+parser.add_argument('--milestones',type=str,default='30,70,90',help='epochs at which the learning rate decays')
+parser.add_argument('--lr_gamma',type=float,default=0.1,help='learning-rate decay factor')
+parser.add_argument('--patience',type=int,default=15,help='early-stopping patience on validation MAE')
 parser.add_argument('--print_every',type=int,default=50,help='')
-parser.add_argument('--seed',type=int,default=99,help='random seed')
-parser.add_argument('--save',type=str,default='./garage/metr',help='save path')
-parser.add_argument('--expid',type=int,default=1,help='experiment id')
+parser.add_argument('--seed',type=int,default=42,help='random seed')
+parser.add_argument('--run_name',type=str,default='run',help='name written into the timing file')
+parser.add_argument('--run_dir',type=str,default='./garage/run',help='folder for checkpoint, metrics and per-window errors')
+parser.add_argument('--timing_csv',type=str,default='',help='file that receives the computational-cost row')
 
 args = parser.parse_args()
 
+# Extra test subsets written by prepare_regimes.py (used when present)
+TEST_SUBSETS = ['test', 'test_wkday', 'test_wkend']
 
+
+def set_seed(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
+
+def sync(device):
+    if device.type == 'cuda':
+        torch.cuda.synchronize(device)
+
+
+def load_subset(data_dir, name, scaler, batch_size):
+    """Load a test subset with the training regime's scaler (same as util.load_dataset)."""
+    path = os.path.join(data_dir, name + '.npz')
+    if not os.path.exists(path):
+        return None
+    d = np.load(path)
+    x, y = d['x'].copy(), d['y']
+    x[..., 0] = scaler.transform(x[..., 0])
+    return {'loader': util.DataLoader(x, y, batch_size), 'y': y}
+
+
+def predict(engine, loader, device):
+    outputs = []
+    engine.model.eval()
+    with torch.no_grad():
+        for x, _ in loader.get_iterator():
+            testx = torch.Tensor(x).to(device).transpose(1, 3)
+            preds = engine.model(testx).transpose(1, 3)   # (B, 1, N, 12)
+            outputs.append(preds[:, 0, :, :])
+    return torch.cat(outputs, dim=0)
+
+
+def evaluate(engine, subset, scaler, device):
+    """Per-horizon metrics + per-window masked MAE (averaged over sensors and horizons)."""
+    realy = torch.Tensor(subset['y']).to(device).transpose(1, 3)[:, 0, :, :]   # (S, N, 12)
+    yhat = predict(engine, subset['loader'], device)[:realy.size(0), ...]
+    pred = scaler.inverse_transform(yhat)
+    rows = []
+    for h in range(args.seq_length):
+        mae, mape, rmse = util.metric(pred[:, :, h], realy[:, :, h])
+        rows.append((h + 1, mae, mape, rmse))
+    mask = (realy != 0).float()
+    abs_err = torch.abs(pred - realy) * mask
+    denom = mask.sum(dim=(1, 2))
+    window_mae = torch.where(denom > 0, abs_err.sum(dim=(1, 2)) / denom.clamp(min=1),
+                             torch.full_like(denom, float('nan')))
+    return rows, window_mae.cpu().numpy()
 
 
 def main():
-    #set seed
-    torch.manual_seed(args.seed)
-    np.random.seed(args.seed)
-    torch.cuda.manual_seed_all(args.seed)
-    
-    #load data
+    set_seed(args.seed)
+    os.makedirs(args.run_dir, exist_ok=True)
+    ckpt_path = os.path.join(args.run_dir, 'best.pth')
+
+    # load data
     device = torch.device(args.device)
-    sensor_ids, sensor_id_to_ind, adj_mx = util.load_adj(args.adjdata,args.adjtype)
+    sensor_ids, sensor_id_to_ind, adj_mx = util.load_adj(args.adjdata, args.adjtype)
     dataloader = util.load_dataset(args.data, args.batch_size, args.batch_size, args.batch_size)
     scaler = dataloader['scaler']
     supports = [torch.tensor(i).to(device) for i in adj_mx]
 
-    print(args)
+    print(args, flush=True)
 
     if args.randomadj:
         adjinit = None
@@ -57,121 +119,145 @@ def main():
     if args.aptonly:
         supports = None
 
-
-
     engine = trainer(scaler, args.in_dim, args.seq_length, args.num_nodes, args.nhid, args.dropout,
-                         args.learning_rate, args.weight_decay, device, supports, args.gcn_bool, args.addaptadj,
-                         adjinit)
+                     args.learning_rate, args.weight_decay, device, supports, args.gcn_bool, args.addaptadj,
+                     adjinit, dual_adaptive=args.dual_adaptive)
 
+    n_params = sum(p.numel() for p in engine.model.parameters() if p.requires_grad)
+    print("Trainable parameters: {:,}".format(n_params), flush=True)
 
-    print("start training...",flush=True)
-    his_loss =[]
-    val_time = []
+    milestones = [int(m) for m in args.milestones.split(',') if m.strip()]
+    scheduler = torch.optim.lr_scheduler.MultiStepLR(engine.optimizer, milestones=milestones, gamma=args.lr_gamma)
+
+    if device.type == 'cuda':
+        torch.cuda.reset_peak_memory_stats(device)
+
+    print("start training...", flush=True)
+    history = []
     train_time = []
-    for i in range(1,args.epochs+1):
-        #if i % 10 == 0:
-            #lr = max(0.000002,args.learning_rate * (0.1 ** (i // 10)))
-            #for g in engine.optimizer.param_groups:
-                #g['lr'] = lr
-        train_loss = []
-        train_mape = []
-        train_rmse = []
+    best_val, best_epoch, wait = float('inf'), 0, 0
+    for i in range(1, args.epochs + 1):
+        train_loss, train_mape, train_rmse = [], [], []
+        sync(device)
         t1 = time.time()
         dataloader['train_loader'].shuffle()
         for iter, (x, y) in enumerate(dataloader['train_loader'].get_iterator()):
-            trainx = torch.Tensor(x).to(device)
-            trainx= trainx.transpose(1, 3)
-            trainy = torch.Tensor(y).to(device)
-            trainy = trainy.transpose(1, 3)
-            metrics = engine.train(trainx, trainy[:,0,:,:])
+            trainx = torch.Tensor(x).to(device).transpose(1, 3)
+            trainy = torch.Tensor(y).to(device).transpose(1, 3)
+            metrics = engine.train(trainx, trainy[:, 0, :, :])
             train_loss.append(metrics[0])
             train_mape.append(metrics[1])
             train_rmse.append(metrics[2])
-            if iter % args.print_every == 0 :
+            if iter % args.print_every == 0:
                 log = 'Iter: {:03d}, Train Loss: {:.4f}, Train MAPE: {:.4f}, Train RMSE: {:.4f}'
-                print(log.format(iter, train_loss[-1], train_mape[-1], train_rmse[-1]),flush=True)
+                print(log.format(iter, train_loss[-1], train_mape[-1], train_rmse[-1]), flush=True)
+        sync(device)
         t2 = time.time()
-        train_time.append(t2-t1)
-        #validation
-        valid_loss = []
-        valid_mape = []
-        valid_rmse = []
+        train_time.append(t2 - t1)
 
-
+        # validation
+        valid_loss, valid_mape, valid_rmse = [], [], []
         s1 = time.time()
         for iter, (x, y) in enumerate(dataloader['val_loader'].get_iterator()):
-            testx = torch.Tensor(x).to(device)
-            testx = testx.transpose(1, 3)
-            testy = torch.Tensor(y).to(device)
-            testy = testy.transpose(1, 3)
-            metrics = engine.eval(testx, testy[:,0,:,:])
+            testx = torch.Tensor(x).to(device).transpose(1, 3)
+            testy = torch.Tensor(y).to(device).transpose(1, 3)
+            metrics = engine.eval(testx, testy[:, 0, :, :])
             valid_loss.append(metrics[0])
             valid_mape.append(metrics[1])
             valid_rmse.append(metrics[2])
+        sync(device)
         s2 = time.time()
-        log = 'Epoch: {:03d}, Inference Time: {:.4f} secs'
-        print(log.format(i,(s2-s1)))
-        val_time.append(s2-s1)
-        mtrain_loss = np.mean(train_loss)
-        mtrain_mape = np.mean(train_mape)
-        mtrain_rmse = np.mean(train_rmse)
 
-        mvalid_loss = np.mean(valid_loss)
-        mvalid_mape = np.mean(valid_mape)
-        mvalid_rmse = np.mean(valid_rmse)
-        his_loss.append(mvalid_loss)
+        lr = engine.optimizer.param_groups[0]['lr']
+        mtrain_loss, mtrain_mape, mtrain_rmse = np.mean(train_loss), np.mean(train_mape), np.mean(train_rmse)
+        mvalid_loss, mvalid_mape, mvalid_rmse = np.mean(valid_loss), np.mean(valid_mape), np.mean(valid_rmse)
+        history.append((i, mtrain_loss, mvalid_loss, mvalid_mape, mvalid_rmse, lr, t2 - t1, s2 - s1))
 
-        log = 'Epoch: {:03d}, Train Loss: {:.4f}, Train MAPE: {:.4f}, Train RMSE: {:.4f}, Valid Loss: {:.4f}, Valid MAPE: {:.4f}, Valid RMSE: {:.4f}, Training Time: {:.4f}/epoch'
-        print(log.format(i, mtrain_loss, mtrain_mape, mtrain_rmse, mvalid_loss, mvalid_mape, mvalid_rmse, (t2 - t1)),flush=True)
-        torch.save(engine.model.state_dict(), args.save+"_epoch_"+str(i)+"_"+str(round(mvalid_loss,2))+".pth")
+        log = ('Epoch: {:03d}, Train Loss: {:.4f}, Train MAPE: {:.4f}, Train RMSE: {:.4f}, Valid Loss: {:.4f}, '
+               'Valid MAPE: {:.4f}, Valid RMSE: {:.4f}, LR: {:.6f}, Training Time: {:.4f}/epoch')
+        print(log.format(i, mtrain_loss, mtrain_mape, mtrain_rmse, mvalid_loss, mvalid_mape, mvalid_rmse,
+                         lr, (t2 - t1)), flush=True)
+
+        # keep only the best checkpoint; early stopping on validation MAE
+        if mvalid_loss < best_val:
+            best_val, best_epoch, wait = mvalid_loss, i, 0
+            torch.save(engine.model.state_dict(), ckpt_path)
+        else:
+            wait += 1
+            if wait >= args.patience:
+                print("Early stopping at epoch {} (best epoch {}, valid MAE {:.4f})".format(i, best_epoch, best_val),
+                      flush=True)
+                break
+        scheduler.step()
+
+    epochs_run = len(train_time)
     print("Average Training Time: {:.4f} secs/epoch".format(np.mean(train_time)))
-    print("Average Inference Time: {:.4f} secs".format(np.mean(val_time)))
 
-    #testing
-    bestid = np.argmin(his_loss)
-    engine.model.load_state_dict(torch.load(args.save+"_epoch_"+str(bestid+1)+"_"+str(round(his_loss[bestid],2))+".pth"))
+    with open(os.path.join(args.run_dir, 'history.csv'), 'w', newline='') as f:
+        w = csv.writer(f)
+        w.writerow(['epoch', 'train_mae', 'val_mae', 'val_mape', 'val_rmse', 'lr', 'train_s', 'val_s'])
+        w.writerows(history)
 
-
-    outputs = []
-    realy = torch.Tensor(dataloader['y_test']).to(device)
-    realy = realy.transpose(1,3)[:,0,:,:]
-
-    for iter, (x, y) in enumerate(dataloader['test_loader'].get_iterator()):
-        testx = torch.Tensor(x).to(device)
-        testx = testx.transpose(1,3)
-        with torch.no_grad():
-            preds = engine.model(testx).transpose(1,3)
-        outputs.append(preds.squeeze())
-
-    yhat = torch.cat(outputs,dim=0)
-    yhat = yhat[:realy.size(0),...]
-
-
+    # testing with the best model
+    engine.model.load_state_dict(torch.load(ckpt_path, map_location=device, weights_only=True))
     print("Training finished")
-    print("The valid loss on best model is", str(round(his_loss[bestid],4)))
+    print("Best epoch:", best_epoch, "| valid MAE on best model:", round(best_val, 4))
 
+    results = []
+    test_pred_s = float('nan')
+    for name in TEST_SUBSETS:
+        if name == 'test':
+            subset = {'loader': dataloader['test_loader'], 'y': dataloader['y_test']}
+            sync(device)
+            p1 = time.time()
+            predict(engine, subset['loader'], device)
+            sync(device)
+            test_pred_s = time.time() - p1          # time to predict the full test set
+        else:
+            subset = load_subset(args.data, name, scaler, args.batch_size)
+            if subset is None:
+                continue
+        rows, window_mae = evaluate(engine, subset, scaler, device)
+        np.save(os.path.join(args.run_dir, 'window_mae_{}.npy'.format(name)), window_mae)
+        for h, mae, mape, rmse in rows:
+            print('[{}] horizon {:d}: Test MAE {:.4f}, MAPE {:.4f}, RMSE {:.4f}'.format(name, h, mae, mape, rmse))
+            results.append((name, h, mae, mape, rmse))
+        avg = np.mean([r[1:] for r in rows], axis=0)
+        print('[{}] average over {} horizons: Test MAE {:.4f}, MAPE {:.4f}, RMSE {:.4f}'.format(
+            name, args.seq_length, *avg), flush=True)
+        results.append((name, 'avg', *avg))
 
-    amae = []
-    amape = []
-    armse = []
-    for i in range(12):
-        pred = scaler.inverse_transform(yhat[:,:,i])
-        real = realy[:,:,i]
-        metrics = util.metric(pred,real)
-        log = 'Evaluate best model on test data for horizon {:d}, Test MAE: {:.4f}, Test MAPE: {:.4f}, Test RMSE: {:.4f}'
-        print(log.format(i+1, metrics[0], metrics[1], metrics[2]))
-        amae.append(metrics[0])
-        amape.append(metrics[1])
-        armse.append(metrics[2])
+    with open(os.path.join(args.run_dir, 'metrics.csv'), 'w', newline='') as f:
+        w = csv.writer(f)
+        w.writerow(['subset', 'horizon', 'mae', 'mape', 'rmse'])
+        w.writerows(results)
 
-    log = 'On average over 12 horizons, Test MAE: {:.4f}, Test MAPE: {:.4f}, Test RMSE: {:.4f}'
-    print(log.format(np.mean(amae),np.mean(amape),np.mean(armse)))
-    torch.save(engine.model.state_dict(), args.save+"_exp"+str(args.expid)+"_best_"+str(round(his_loss[bestid],2))+".pth")
-
+    peak_mb = (torch.cuda.max_memory_allocated(device) / 2**20) if device.type == 'cuda' else float('nan')
+    cost = {
+        'run': args.run_name,
+        'params': n_params,
+        'peak_gpu_mem_mb': round(peak_mb, 1),
+        'mean_epoch_s': round(float(np.mean(train_time)), 3),
+        'test_pred_s': round(test_pred_s, 3),
+        'epochs_run': epochs_run,
+        'best_epoch': best_epoch,
+        'best_val_mae': round(float(best_val), 4),
+        'device': torch.cuda.get_device_name(device) if device.type == 'cuda' else 'cpu',
+        'torch': torch.__version__,
+    }
+    print("Cost:", cost, flush=True)
+    if args.timing_csv:
+        os.makedirs(os.path.dirname(os.path.abspath(args.timing_csv)), exist_ok=True)
+        new = not os.path.exists(args.timing_csv)
+        with open(args.timing_csv, 'a', newline='') as f:
+            w = csv.DictWriter(f, fieldnames=list(cost))
+            if new:
+                w.writeheader()
+            w.writerow(cost)
 
 
 if __name__ == "__main__":
     t1 = time.time()
     main()
     t2 = time.time()
-    print("Total time spent: {:.4f}".format(t2-t1))
+    print("Total time spent: {:.4f}".format(t2 - t1))
